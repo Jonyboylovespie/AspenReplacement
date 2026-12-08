@@ -11,7 +11,7 @@ import threading
 from cryptography.fernet import InvalidToken
 import requests
 
-from aspen import AspenClient, AspenError, AuthenticationRequired, CookieImportError, parse_cookies
+from aspen import AspenClient, AspenError, AuthenticationRequired, CookieImportError, parse_cookies, retain_activity_totals
 from snapshots import expand_snapshot, pack_snapshot
 from storage import atomic_write
 
@@ -185,6 +185,8 @@ class Store:
                             saved = previous.get(feature, {})
                             if not fresh.get("available") and saved.get("available"):
                                 snapshot[feature] = {**saved, "stale": True, "error": fresh.get("error", "Refresh failed.")}
+                            elif feature == "activityFeed" and fresh.get("available") and saved.get("available"):
+                                snapshot[feature] = retain_activity_totals(fresh, saved)
                     self.save(snapshot)
                     self.error = None
                     self.needs_auth = False

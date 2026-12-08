@@ -42,10 +42,13 @@ function letterGradeClass(value) {
   return "grade-low";
 }
 
-function activityGradeDisplay(score) {
-  const match = String(score).match(/^\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*$/);
-  if (!match || Number(match[2]) <= 0) return "—";
-  const percentage = Number(match[1]) / Number(match[2]) * 100;
+function activityGradeDisplay(score, reportedPercentage) {
+  let percentage = /^\d+(?:\.\d+)?$/.test(String(reportedPercentage)) ? Number(reportedPercentage) : NaN;
+  if (!Number.isFinite(percentage)) {
+    const match = String(score).match(/^\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*$/);
+    if (!match || Number(match[2]) <= 0) return "—";
+    percentage = Number(match[1]) / Number(match[2]) * 100;
+  }
   if (!Number.isFinite(percentage)) return "—";
   const letter = classGradeDisplay(percentage).split(" ").pop();
   return `${Number(percentage.toFixed(1))}% ${letter}`;

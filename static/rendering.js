@@ -15,7 +15,7 @@ function activityScore(item, course) {
   // Sample data and some Aspen scores already include points possible.
   if (String(grade).includes("/")) return grade;
   const assignment = item.assignmentOid ? course?.assignments?.find(a => a.oid === item.assignmentOid) : null;
-  const total = assignment?.totalPoints;
+  const total = item.pointsPossible ?? item.estimatedPointsPossible ?? assignment?.totalPoints;
   const possible = total === undefined || total === null || total === "" ? "—" :
     Number.isFinite(Number(total)) ? Number(total) : total;
   return `${grade} / ${possible}`;
@@ -63,7 +63,7 @@ function renderFeed() {
       [labels[item.type], item.period ? `Period ${item.period}` : "", attendanceFlags(item), reasons.get(item.oid)].filter(Boolean).join(" • ")));
     content.append(element("small", item.type === "grade" ? labels[item.type] : "Attendance recorded"));
     const score = item.type === "grade" ? activityScore(item, course) : (item.code || "—");
-    const gradeText = item.type === "grade" ? activityGradeDisplay(score) : "—";
+    const gradeText = item.type === "grade" ? activityGradeDisplay(score, item.percentage) : "—";
     row.classList.add(activityColorClass(item, gradeText));
     const value = element("div", score);
     value.className = "event-value";

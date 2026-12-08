@@ -1,5 +1,6 @@
 """Request-based, read-only access to the logged-in student's Aspen portal."""
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import re
 import time
@@ -469,6 +470,24 @@ def schedule_course(cell):
             "department": department[0] if department else ""}
 
 
+def activity_percentage(attributes):
+    attributes = {key.lower(): value for key, value in attributes.items()}
+    for key in ("percentage", "percent", "percentagevalue", "gradepercent", "gradepercentage",
+                "scorepercent", "scorepercentage"):
+        percentage = numeric_grade(attributes.get(key))
+        if percentage is not None:
+            return percentage.removesuffix("%").strip()
+    match = re.search(r"(?<![\w.+-])(\d+(?:\.\d+)?)\s*%", attributes.get("grade", ""))
+    return match[1] if match else None
+
+
+def estimated_activity_total(grade, percentage):
+    if not grade or "/" in grade or percentage is None or Decimal(percentage) <= 0:
+        return None
+    possible = (Decimal(grade) * 100 / Decimal(percentage)).to_integral_value(rounding=ROUND_HALF_UP)
+    return int(possible) if possible > 0 else None
+
+
 def read_activity(xml, student_oid):
     try:
         if "<!DOCTYPE" in xml.upper() or "<!ENTITY" in xml.upper():
@@ -496,6 +515,15 @@ def read_activity(xml, student_oid):
                      "assignmentOid": item.get("assignmentoid"), "termOid": item.get("gtmoid"),
                      "assignmentName": item.get("assignmentname", ""), "grade": numeric_grade(item.get("grade"), points=True) if grade else None,
                      "code": item.get("code", ""), "period": item.get("period", "")}
+            if grade:
+                percentage = activity_percentage(item.attrib)
+                if percentage is not None:
+                    event["percentage"] = percentage
+                    if re.match(r"\s*\d+(?:\.\d+)?\s*%", item.get("grade", "")):
+                        event["grade"] = None
+                    estimate = estimated_activity_total(event["grade"], percentage)
+                    if estimate is not None:
+                        event["estimatedPointsPossible"] = estimate
             for flag in ("absent", "tardy", "dismissed", "excused"):
                 event[flag] = {"true": True, "false": False}.get(item.get(flag))
             events.append(event)
@@ -505,6 +533,36 @@ def read_activity(xml, student_oid):
     return {"available": True, "scope": "Last 60 days" if root.get("daterange") == "4" else "Aspen's recent activity window",
             "datePrecision": "day", "events": events, "unsupportedTypes": sorted(unsupported),
             "gradesEnabled": root.get("grades") == "true", "attendanceEnabled": root.get("attendance") == "true"}
+
+
+def positive_points(value):
+    points = str(value).strip()
+    return points if re.fullmatch(r"\d+(?:\.\d+)?", points) and Decimal(points) > 0 else None
+
+
+def retain_activity_totals(fresh, saved):
+    """Keep verified totals when the same student's assignment is temporarily missing."""
+    def assignment_key(event):
+        return event.get("assignmentOid"), event.get("studentScheduleOid"), event.get("termOid")
+
+    totals = {}
+    for event in saved.get("events", []):
+        if event.get("type") == "grade" and event.get("assignmentOid"):
+            score_total = str(event.get("grade") or "").partition("/")[2]
+            total = positive_points(score_total) or positive_points(event.get("pointsPossible"))
+            if total is not None:
+                totals[assignment_key(event)] = total
+    if not totals:
+        return fresh
+    events = []
+    for event in fresh.get("events", []):
+        total = totals.get(assignment_key(event))
+        grade = str(event.get("grade") or "")
+        if (total is not None and event.get("type") == "grade" and grade and "/" not in grade
+                and not event.get("pointsPossible")):
+            event = {**event, "pointsPossible": total}
+        events.append(event)
+    return {**fresh, "events": events}
 
 
 def cache_grade_periods(load_period, year="current", quarter="current"):
@@ -569,6 +627,7 @@ class AspenClient:
         self.desktop_available = any(c.name == "JSESSIONID" and c.path.startswith("/aspen") for c in cookies)
         self.history_cache = {}
         self.history_updated_at = None
+        self.activity_assignment_totals = {}
 
     def invalidate_history(self):
         self.history_updated_at = None
@@ -608,7 +667,7 @@ class AspenClient:
 
     def sync(self, year="current", quarter="current"):
         shared = {"api": {}, "summaries": {}, "courses": {}}
-        expired = self.history_updated_at is None or time.monotonic() - self.history_updated_at >= HISTORY_REFRESH_SECONDS
+        expired = self.history_updated_at is None or time.monotonic() >= self.history_updated_at + HISTORY_REFRESH_SECONDS
         history = {} if expired else dict(self.history_cache)
 
         def load(context, term):
@@ -622,11 +681,70 @@ class AspenClient:
             return snapshot
 
         snapshot = cache_grade_periods(load, year, quarter)
+        activity_totals = self.attach_activity_totals(
+            snapshot, shared["courses"], {} if expired else self.activity_assignment_totals)
         # Publish the history cache only after all required reads succeed.
         self.history_cache = history
+        self.activity_assignment_totals = activity_totals
         if expired:
             self.history_updated_at = time.monotonic()
         return snapshot
+
+    def attach_activity_totals(self, snapshot, courses, saved_totals):
+        """Use assignment reads from this sync, before any cached quarter views."""
+        feed = snapshot["activityFeed"]
+        if not feed.get("available"):
+            return saved_totals
+        fetched_terms = set()
+        assignments = {}
+        for (_, schedule_oid), (terms, rows) in courses.items():
+            fetched_terms.update((schedule_oid, term["oid"]) for term in terms)
+            for assignment in rows:
+                total = positive_points(assignment.get("totalPoints"))
+                if assignment.get("oid") and total is not None:
+                    assignments[assignment["oid"]] = schedule_oid, assignment["termOid"], total
+
+        student_oid = snapshot["student"]["studentOid"]
+        lookup_results = {}
+        activity_totals = {}
+        events = []
+        for event in feed["events"]:
+            grade = str(event.get("grade") or "")
+            oid = event.get("assignmentOid")
+            if event.get("type") != "grade" or not grade or "/" in grade or not oid:
+                events.append(event)
+                continue
+            schedule_oid, term_oid = event.get("studentScheduleOid"), event.get("termOid")
+            assignment = assignments.get(oid)
+            total = None
+            if (assignment and (not schedule_oid or schedule_oid == assignment[0])
+                    and (not term_oid or term_oid == assignment[1])):
+                total = assignment[2]
+            elif not event.get("estimatedPointsPossible") and (schedule_oid, term_oid) not in fetched_terms:
+                key = student_oid, schedule_oid, term_oid, oid
+                if key not in lookup_results:
+                    lookup_results[key] = saved_totals.get(key) or self.lookup_activity_total(student_oid, oid, term_oid)
+                total = lookup_results[key]
+                # Cache only successes so unresolved assignments retry on the next sync.
+                if total is not None:
+                    activity_totals[key] = total
+            events.append({**event, "pointsPossible": total} if total is not None else event)
+        snapshot["activityFeed"] = {**feed, "events": events}
+        return activity_totals
+
+    def lookup_activity_total(self, student_oid, assignment_oid, term_oid):
+        try:
+            rows = self.api("/assignments/" + quote(assignment_oid, safe=""), {"studentOid": student_oid})
+        except AspenError:
+            return None
+        if isinstance(rows, list):
+            for row in rows:
+                if (isinstance(row, dict) and row.get("oid") == assignment_oid
+                        and (not term_oid or row.get("termOid") in (None, term_oid))):
+                    total = positive_points(row.get("totalPoints"))
+                    if total is not None:
+                        return total
+        return None
 
     def sync_period(self, year="current", quarter="current", shared=None):
         # Reuse assignment/term reads across quarter views within this refresh.
@@ -717,7 +835,7 @@ class AspenClient:
                 assignments = []
                 for term in terms:
                     items = read("/assignments", {"studentOid": student_oid, "studentScheduleOid": schedule_oid,
-                                     "gradeTermOid": term["oid"], "districtContextOid": year})
+                                     "gradeTermOid": term["oid"], "districtContextOid": year}) or []
                     assignments.extend({**collect_assignment(item), "termOid": term["oid"], "termName": term["gradeTermId"]}
                                        for item in items)
                 details = terms, assignments
