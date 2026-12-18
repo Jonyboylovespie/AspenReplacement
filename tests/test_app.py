@@ -83,7 +83,8 @@ class ScraperTests(unittest.TestCase):
         self.assertEqual(data["records"][1]["oid"], "ATT123")
         self.assertFalse(data["partial"])
         self.assertTrue(read_attendance(self.attendance_html(rows, 3))["partial"])
-        self.assertTrue(read_attendance(self.attendance_html(rows, 2, '<a href="javascript:nextPage()">Next</a>'))["partial"])
+        self.assertTrue(read_attendance(self.attendance_html(rows, 0, '<a href="javascript:nextPage()">Next</a>'))["partial"])
+        self.assertFalse(read_attendance(self.attendance_html(rows, 2, '<a href="javascript:nextPage()">Next</a>'))["partial"])
 
     def test_attendance_follows_aspen_paging(self):
         page_one = self.attendance_html(
@@ -120,6 +121,31 @@ class ScraperTests(unittest.TestCase):
         stuck = fetch_attendance(StuckClient())
         self.assertEqual(len(stuck["records"]), 1)
         self.assertTrue(stuck["partial"])
+
+    def test_attendance_total_reached_ignores_persistent_next_control(self):
+        # Live Aspen keeps an enabled ">" button even when every record is on the page.
+        html = self.attendance_html(
+            '<tr class="listCell"><td></td><td>10/1/2026</td><td>A-E</td><td></td></tr>', 1,
+            '<input type="hidden" name="userEvent" value="0">'
+            '<input type="button" title="Go to the next page" class="listHeaderControl" value="&gt;" '
+            'onclick="doSubmit(10, this.form);return false;">')
+        requests_made = []
+
+        class Client:
+            def request(self, method, path, data=None):
+                requests_made.append(method)
+                response = type("Response", (), {})()
+                response.text, response.url = html, "https://aspen.example/aspen/studentAttendanceList.do"
+                return response
+
+        data = fetch_attendance(Client())
+        self.assertEqual(requests_made, ["GET"])
+        self.assertFalse(data["partial"])
+        self.assertFalse(read_attendance(html)["partial"])
+        # Without an authoritative count, the Next control still marks the page incomplete.
+        self.assertTrue(read_attendance(html.replace("totalRecords = 1;", ""))["partial"])
+        # A count larger than what was read stays incomplete.
+        self.assertTrue(read_attendance(html.replace("totalRecords = 1;", "totalRecords = 4;"))["partial"])
 
     def test_empty_attendance_is_distinct_from_unreadable_or_expired(self):
         data = read_attendance(self.attendance_html())

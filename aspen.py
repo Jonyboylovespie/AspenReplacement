@@ -428,19 +428,28 @@ def read_attendance_page(html):
             "summary": values.get("userParam", "") if "Absences:" in values.get("userParam", "") else ""}
 
 
+def attendance_total(page):
+    return max(page["counts"], default=0)
+
+
+def attendance_key(record):
+    return record["oid"] or (record["date"], record["code"], record["reason"])
+
+
 def merge_attendance(pages):
     first, last = pages[0], pages[-1]
     records, seen = [], set()
     for page in pages:
         for record in page["records"]:
-            key = record["oid"] or (record["date"], record["code"], record["reason"])
+            key = attendance_key(record)
             if key not in seen:
                 seen.add(key)
                 records.append(record)
-    # totalRecords is a grid count; also flag a remaining Next control rather than
-    # claiming that the pages read are necessarily the whole history.
-    total = max(first["counts"], default=0)
-    partial = last["hasNext"] or total > len(records)
+    # A positive totalRecords is Aspen's authoritative grid count: Aspen keeps an
+    # enabled Next control even on the last page, so it decides completeness when
+    # present. Without a count, a remaining Next control means pages are missing.
+    total = attendance_total(first)
+    partial = total > len(records) if total else last["hasNext"]
     return {"available": True, "scope": "Current school year" if first["currentYear"] else "Aspen's selected attendance filter",
             "summary": first["summary"], "partial": partial,
             "records": sorted(records, key=lambda r: r["date"], reverse=True)}
@@ -454,20 +463,21 @@ def fetch_attendance(client):
     """Read every page of Aspen's attendance list by following its Next control."""
     response = client.request("GET", ATTENDANCE_PATH)
     pages = [read_attendance_page(response.text)]
-    while pages[-1]["nextPage"] and len(pages) < ATTENDANCE_MAX_PAGES:
+    total = attendance_total(pages[0])
+    known = {attendance_key(r) for r in pages[0]["records"]}
+    while pages[-1]["nextPage"] and len(pages) < ATTENDANCE_MAX_PAGES and not (total and len(known) >= total):
         page = pages[-1]
         event, param = page["nextPage"]
         data = [(name, value) for name, value in page["fields"] if name not in {"userEvent", "userParam"}]
         data += [("userEvent", event), ("userParam", param or "")]
         response = client.request("POST", urljoin(response.url, page["form"].get("action") or response.url), data=data)
         following = read_attendance_page(response.text)
-        known = {r["oid"] or (r["date"], r["code"], r["reason"]) for p in pages for r in p["records"]}
-        if not following["records"] or all((r["oid"] or (r["date"], r["code"], r["reason"])) in known
-                                           for r in following["records"]):
+        if not following["records"] or all(attendance_key(r) in known for r in following["records"]):
             # Aspen ignored the paging event; stop instead of looping on one page.
             page["nextPage"] = None
             break
         pages.append(following)
+        known.update(attendance_key(r) for r in following["records"])
     return merge_attendance(pages)
 
 
