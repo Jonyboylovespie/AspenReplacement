@@ -10,7 +10,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Store
 from helpers import create_test_app as create_app
-from aspen import (AspenError, AuthenticationRequired, AspenClient, form_fields, parse_cookies,
+from aspen import (AspenError, AuthenticationRequired, AspenClient, fetch_attendance, form_fields, parse_cookies,
                    read_activity, read_attendance, read_average_summary, read_class_list_form,
                    read_schedule_matrix)
 
@@ -84,6 +84,42 @@ class ScraperTests(unittest.TestCase):
         self.assertFalse(data["partial"])
         self.assertTrue(read_attendance(self.attendance_html(rows, 3))["partial"])
         self.assertTrue(read_attendance(self.attendance_html(rows, 2, '<a href="javascript:nextPage()">Next</a>'))["partial"])
+
+    def test_attendance_follows_aspen_paging(self):
+        page_one = self.attendance_html(
+            '<tr class="listCell"><td></td><td>10/1/2026</td><td>A-E</td><td></td></tr>', 2,
+            '<input type="hidden" name="userEvent" value="0">'
+            '<a href="#" onclick="doParamSubmit(10, document.forms[0], \'next\')"><img alt="Next"></a>')
+        page_two = self.attendance_html(
+            '<tr class="listCell"><td></td><td>9/30/2026</td><td>T-E</td><td>Late bus</td></tr>', 2,
+            '<input type="hidden" name="userEvent" value="0"><img alt="Next">')
+        requests_made = []
+
+        class Response:
+            def __init__(self, text):
+                self.text, self.url = text, "https://aspen.example/aspen/studentAttendanceList.do"
+
+        class Client:
+            def request(self, method, path, data=None):
+                requests_made.append((method, dict(data or [])))
+                return Response(page_one if method == "GET" else page_two)
+
+        data = fetch_attendance(Client())
+        self.assertEqual([r["date"] for r in data["records"]], ["2026-10-01", "2026-09-30"])
+        self.assertFalse(data["partial"])
+        self.assertEqual(data["summary"], "Absences: 1.0 Tardies: 0")
+        self.assertEqual(requests_made[1][1]["userEvent"], "10")
+        self.assertEqual(requests_made[1][1]["userParam"], "next")
+        self.assertEqual(requests_made[1][1]["filterDefinitionId"], "###currentYear")
+
+        # If Aspen ignores the paging event, stop and keep the honest partial warning.
+        class StuckClient(Client):
+            def request(self, method, path, data=None):
+                return Response(page_one)
+
+        stuck = fetch_attendance(StuckClient())
+        self.assertEqual(len(stuck["records"]), 1)
+        self.assertTrue(stuck["partial"])
 
     def test_empty_attendance_is_distinct_from_unreadable_or_expired(self):
         data = read_attendance(self.attendance_html())

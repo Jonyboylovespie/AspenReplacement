@@ -365,7 +365,35 @@ def activity_date(value, pattern="%Y-%m-%d"):
         raise AspenError("Aspen returned an unreadable attendance or activity date.") from None
 
 
-def read_attendance(html):
+ATTENDANCE_PATH = "/aspen/studentAttendanceList.do?navkey=myInfo.att.list"
+ATTENDANCE_MAX_PAGES = 20
+PAGING_CALL = re.compile(r"\bdo(?:Param)?Submit\(\s*(\d+)\s*(?:,\s*[^,()]*?\s*(?:,\s*['\"]([^'\"]*)['\"])?)?\s*\)")
+
+
+def attendance_next_page(form):
+    """Return Aspen's (event, param) for an enabled Next control, if it can be followed."""
+    found = False
+    for control in form.find_all(["a", "input", "img", "button"]):
+        label = " ".join([control.get("alt", ""), control.get("title", ""),
+                          control.get("value", ""), text_of(control)])
+        if not re.search(r"\bnext\b", label, re.I) or control.has_attr("disabled"):
+            continue
+        parent = control.find_parent("a")
+        scripts = [control.get("href", ""), control.get("onclick", "")]
+        if parent:
+            scripts += [parent.get("href", ""), parent.get("onclick", "")]
+        scripts = [script for script in scripts if script and script != "#"]
+        if not any(scripts):
+            continue
+        found = True
+        for script in scripts:
+            match = PAGING_CALL.search(script)
+            if match:
+                return found, (match[1], match[2])
+    return found, None
+
+
+def read_attendance_page(html):
     soup = BeautifulSoup(html, "html.parser")
     form = soup.find("form", attrs={"name": "studentAttendanceListForm"})
     if not form:
@@ -390,22 +418,57 @@ def read_attendance(html):
         oid = re.search(r"ATT[A-Za-z0-9]+", link["href"]) if link else None
         records.append({"oid": oid[0] if oid else None, "date": activity_date(date, "%m/%d/%Y"),
                         "code": code, "reason": reason})
-    fields = dict(form_fields(form))
-    current_year = fields.get("filterDefinitionId") == "###currentYear"
-    # totalRecords is a grid count; also flag visible paging controls rather than
-    # claiming that a single returned page is necessarily the whole history.
-    counts = re.findall(r"\btotalRecords\s*=\s*(\d+)\s*;", html)
-    has_next = False
-    for control in form.find_all(["a", "input", "img", "button"]):
-        label = " ".join([control.get("alt", ""), control.get("title", ""),
-                          control.get("value", ""), text_of(control)])
-        if re.search(r"\bnext\b", label, re.I) and not control.has_attr("disabled"):
-            if control.get("href") or control.get("onclick") or control.find_parent("a", href=True):
-                has_next = True
-    partial = has_next or any(int(count) > len(records) for count in counts)
-    return {"available": True, "scope": "Current school year" if current_year else "Aspen's selected attendance filter",
-            "summary": fields.get("userParam", "") if "Absences:" in fields.get("userParam", "") else "",
-            "partial": partial, "records": sorted(records, key=lambda r: r["date"], reverse=True)}
+    fields = form_fields(form)
+    values = dict(fields)
+    has_next, next_page = attendance_next_page(form)
+    counts = [int(count) for count in re.findall(r"\btotalRecords\s*=\s*(\d+)\s*;", html)]
+    return {"form": form, "fields": fields, "records": records, "counts": counts,
+            "hasNext": has_next, "nextPage": next_page,
+            "currentYear": values.get("filterDefinitionId") == "###currentYear",
+            "summary": values.get("userParam", "") if "Absences:" in values.get("userParam", "") else ""}
+
+
+def merge_attendance(pages):
+    first, last = pages[0], pages[-1]
+    records, seen = [], set()
+    for page in pages:
+        for record in page["records"]:
+            key = record["oid"] or (record["date"], record["code"], record["reason"])
+            if key not in seen:
+                seen.add(key)
+                records.append(record)
+    # totalRecords is a grid count; also flag a remaining Next control rather than
+    # claiming that the pages read are necessarily the whole history.
+    total = max(first["counts"], default=0)
+    partial = last["hasNext"] or total > len(records)
+    return {"available": True, "scope": "Current school year" if first["currentYear"] else "Aspen's selected attendance filter",
+            "summary": first["summary"], "partial": partial,
+            "records": sorted(records, key=lambda r: r["date"], reverse=True)}
+
+
+def read_attendance(html):
+    return merge_attendance([read_attendance_page(html)])
+
+
+def fetch_attendance(client):
+    """Read every page of Aspen's attendance list by following its Next control."""
+    response = client.request("GET", ATTENDANCE_PATH)
+    pages = [read_attendance_page(response.text)]
+    while pages[-1]["nextPage"] and len(pages) < ATTENDANCE_MAX_PAGES:
+        page = pages[-1]
+        event, param = page["nextPage"]
+        data = [(name, value) for name, value in page["fields"] if name not in {"userEvent", "userParam"}]
+        data += [("userEvent", event), ("userParam", param or "")]
+        response = client.request("POST", urljoin(response.url, page["form"].get("action") or response.url), data=data)
+        following = read_attendance_page(response.text)
+        known = {r["oid"] or (r["date"], r["code"], r["reason"]) for p in pages for r in p["records"]}
+        if not following["records"] or all((r["oid"] or (r["date"], r["code"], r["reason"])) in known
+                                           for r in following["records"]):
+            # Aspen ignored the paging event; stop instead of looping on one page.
+            page["nextPage"] = None
+            break
+        pages.append(following)
+    return merge_attendance(pages)
 
 
 def read_schedule_matrix(html):
@@ -799,13 +862,13 @@ class AspenClient:
             attendance, activity, schedule = shared["features"]
         elif self.desktop_available:
             for name, path, parser in [
-                ("Attendance", "/aspen/studentAttendanceList.do?navkey=myInfo.att.list", read_attendance),
+                ("Attendance", None, lambda body: fetch_attendance(self)),
                 ("Recent activity", "/aspen/studentRecentActivityWidget.do", lambda body: read_activity(body, student_oid)),
                 ("Schedule", SCHEDULE_PATH, read_schedule_matrix),
             ]:
                 try:
                     params = {"preferences": ACTIVITY_PREFERENCES} if name == "Recent activity" else None
-                    data = parser(self.request("GET", path, params=params).text)
+                    data = parser(None if path is None else self.request("GET", path, params=params).text)
                     data["fetchedAt"] = datetime.now(timezone.utc).isoformat()
                 except AspenError as error:
                     data = {"available": False, "error": str(error),
