@@ -147,6 +147,54 @@ class ScraperTests(unittest.TestCase):
         # A count larger than what was read stays incomplete.
         self.assertTrue(read_attendance(html.replace("totalRecords = 1;", "totalRecords = 4;"))["partial"])
 
+    def page_list_attendance_html(self, rows, count, selected):
+        options = "".join(f'<option value="{i}"{" selected" if i == selected else ""}>page {i}</option>' for i in (0, 1))
+        return self.attendance_html(rows, count,
+            '<input type="hidden" name="userEvent" value="930">'
+            '<input type="hidden" name="scrollDirection" value="">'
+            '<input type="button" title="Go to the previous page" value="&lt;" onclick="doSubmit(20, this.form);return false;">'
+            f'<select name="topPageSelected" onchange="doSubmit(30, this.form);return false;">{options}</select>'
+            '<input type="button" title="Go to the next page" value="&gt;" onclick="doSubmit(10, this.form);return false;">')
+
+    def test_attendance_reads_every_page_list_page_from_the_last_page(self):
+        # Live Aspen opens on the last page; totalRecords counts only that page.
+        older = "".join(f'<tr class="listCell"><td></td><td>9/{day}/2026</td><td>A-E</td><td></td></tr>' for day in range(1, 21))
+        last_page = self.page_list_attendance_html(
+            '<tr class="listCell"><td></td><td>10/1/2026</td><td>T-E</td><td></td></tr>', 1, 1)
+        first_page = self.page_list_attendance_html(older, 20, 0)
+        self.assertTrue(read_attendance(last_page)["partial"])
+        posts = []
+
+        def response(text):
+            result = type("Response", (), {})()
+            result.text, result.url = text, "https://aspen.example/aspen/studentAttendanceList.do"
+            return result
+
+        class Client:
+            def request(self, method, path, data=None):
+                if method == "GET":
+                    return response(last_page)
+                posts.append(data)
+                return response(first_page)
+
+        data = fetch_attendance(Client())
+        self.assertEqual(len(data["records"]), 21)
+        self.assertFalse(data["partial"])
+        self.assertEqual(len(posts), 1)
+        fields = dict(posts[0])
+        self.assertEqual((fields["userEvent"], fields["userParam"], fields["topPageSelected"]), ("30", "", "0"))
+        self.assertEqual([name for name, _ in posts[0]].count("topPageSelected"), 1)
+        self.assertEqual(fields["filterDefinitionId"], "###currentYear")
+
+        # If Aspen ignores the page selection, keep the incomplete warning.
+        class IgnoringClient:
+            def request(self, method, path, data=None):
+                return response(last_page)
+
+        stuck = fetch_attendance(IgnoringClient())
+        self.assertEqual(len(stuck["records"]), 1)
+        self.assertTrue(stuck["partial"])
+
     def test_empty_attendance_is_distinct_from_unreadable_or_expired(self):
         data = read_attendance(self.attendance_html())
         self.assertTrue(data["available"])

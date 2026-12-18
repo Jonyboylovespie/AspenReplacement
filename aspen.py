@@ -423,9 +423,22 @@ def read_attendance_page(html):
     has_next, next_page = attendance_next_page(form)
     counts = [int(count) for count in re.findall(r"\btotalRecords\s*=\s*(\d+)\s*;", html)]
     return {"form": form, "fields": fields, "records": records, "counts": counts,
-            "hasNext": has_next, "nextPage": next_page,
+            "hasNext": has_next, "nextPage": next_page, "pageList": attendance_page_list(form),
             "currentYear": values.get("filterDefinitionId") == "###currentYear",
             "summary": values.get("userParam", "") if "Absences:" in values.get("userParam", "") else ""}
+
+
+def attendance_page_list(form):
+    """Read Aspen's page selector: option values, the selected page, and its submit event."""
+    select = form.find("select", attrs={"name": "topPageSelected"})
+    if not select:
+        return None
+    options = select.find_all("option")
+    selected = next((o for o in options if o.has_attr("selected")), options[0] if options else None)
+    match = PAGING_CALL.search(select.get("onchange", "") or "")
+    return {"values": [o.get("value", text_of(o)) for o in options],
+            "selected": selected.get("value", text_of(selected)) if selected else None,
+            "event": match[1] if match else None}
 
 
 def attendance_total(page):
@@ -436,7 +449,7 @@ def attendance_key(record):
     return record["oid"] or (record["date"], record["code"], record["reason"])
 
 
-def merge_attendance(pages):
+def merge_attendance(pages, pages_read=None):
     first, last = pages[0], pages[-1]
     records, seen = [], set()
     for page in pages:
@@ -445,13 +458,22 @@ def merge_attendance(pages):
             if key not in seen:
                 seen.add(key)
                 records.append(record)
-    # A positive totalRecords is Aspen's authoritative grid count: Aspen keeps an
-    # enabled Next control even on the last page, so it decides completeness when
-    # present. Without a count, a remaining Next control means pages are missing.
-    total = attendance_total(first)
-    partial = total > len(records) if total else last["hasNext"]
+    page_list = first["pageList"]
+    if page_list and len(page_list["values"]) > 1:
+        # With a page selector, totalRecords counts only the displayed page, and
+        # Aspen may open on any page (often the last). Complete means every listed
+        # page was actually read.
+        read = pages_read if pages_read is not None else {page_list["selected"]}
+        partial = not set(page_list["values"]) <= read
+    else:
+        # Single page: a positive totalRecords decides completeness, because Aspen
+        # keeps an enabled Next control even on its only page. Without a count, a
+        # Next control means pages may be missing.
+        total = attendance_total(first)
+        partial = total > len(records) if total else last["hasNext"]
+    summary = next((page["summary"] for page in pages if page["summary"]), "")
     return {"available": True, "scope": "Current school year" if first["currentYear"] else "Aspen's selected attendance filter",
-            "summary": first["summary"], "partial": partial,
+            "summary": summary, "partial": partial,
             "records": sorted(records, key=lambda r: r["date"], reverse=True)}
 
 
@@ -459,18 +481,45 @@ def read_attendance(html):
     return merge_attendance([read_attendance_page(html)])
 
 
+def submit_attendance(client, response, page, event, **overrides):
+    """Submit Aspen's attendance form the way its doSubmit/doParamSubmit JavaScript does."""
+    data = [(name, value) for name, value in page["fields"] if name not in {"userEvent", *overrides}]
+    data += [("userEvent", event), *overrides.items()]
+    action = urljoin(response.url, page["form"].get("action") or response.url)
+    return client.request("POST", action, data=data)
+
+
 def fetch_attendance(client):
-    """Read every page of Aspen's attendance list by following its Next control."""
+    """Read every page of Aspen's attendance list."""
     response = client.request("GET", ATTENDANCE_PATH)
     pages = [read_attendance_page(response.text)]
-    total = attendance_total(pages[0])
+    page_list = pages[0]["pageList"]
+    if page_list and len(page_list["values"]) > 1:
+        # Select each listed page by index, whichever page Aspen opened on.
+        read = {page_list["selected"]}
+        if not page_list["event"]:
+            return merge_attendance(pages, read)
+        for value in page_list["values"]:
+            if value in read:
+                continue
+            if len(pages) >= ATTENDANCE_MAX_PAGES:
+                break
+            response = submit_attendance(client, response, pages[-1], page_list["event"],
+                                         userParam="", topPageSelected=value)
+            page = read_attendance_page(response.text)
+            if not page["pageList"] or page["pageList"]["selected"] != value:
+                # Aspen did not switch pages; keep the incomplete warning.
+                break
+            pages.append(page)
+            read.add(value)
+        return merge_attendance(pages, read)
     known = {attendance_key(r) for r in pages[0]["records"]}
+    total = attendance_total(pages[0])
     while pages[-1]["nextPage"] and len(pages) < ATTENDANCE_MAX_PAGES and not (total and len(known) >= total):
         page = pages[-1]
         event, param = page["nextPage"]
-        data = [(name, value) for name, value in page["fields"] if name not in {"userEvent", "userParam"}]
-        data += [("userEvent", event), ("userParam", param or "")]
-        response = client.request("POST", urljoin(response.url, page["form"].get("action") or response.url), data=data)
+        overrides = {"userParam": param} if param is not None else {}
+        response = submit_attendance(client, response, page, event, **overrides)
         following = read_attendance_page(response.text)
         if not following["records"] or all(attendance_key(r) in known for r in following["records"]):
             # Aspen ignored the paging event; stop instead of looping on one page.
