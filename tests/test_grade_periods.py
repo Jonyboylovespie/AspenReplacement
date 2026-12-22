@@ -162,6 +162,46 @@ class GradePeriodTests(unittest.TestCase):
             self.assertIsNone(store.client)
             self.assertTrue(store.needs_auth)
 
+    def test_background_sync_recalculates_current_and_explicit_quarter_with_cached_roster(self):
+        client = AspenClient(requests.cookies.RequestsCookieJar())
+        terms = [{"oid": "term-1", "gradeTermId": "Q1"}, {"oid": "term-2", "gradeTermId": "Q2"}]
+        scores = [{"oid": "first", "totalPoints": "100", "scoreLightModels": [{"score": "75"}]}]
+
+        def api(path, params=None):
+            if path == "/users/current":
+                return {"personOid": "person"}
+            if path == "/students/studentByPersonOid":
+                return {"studentOid": "student", "schoolOid": "school", "name": "Test"}
+            if path in {"/schools/forStudent", "/classes/term-1"}:
+                return []
+            if path in {"/gradeTerm/student", "/gradeTerm/class/english"}:
+                return terms
+            if path in {"/classes/current", "/classes/all", "/classes/term-2"}:
+                return [{"studentScheduleOid": "english", "courseName": "English"}]
+            if path == "/assignments":
+                if params["gradeTermOid"] == "term-2":
+                    return scores
+                return [{"oid": "old", "totalPoints": "100", "scoreLightModels": [{"score": "95"}]}]
+            self.fail(f"Unexpected endpoint: {path}")
+
+        with patch.object(client, "api", side_effect=api) as read:
+            initial = client.sync()
+            self.assertEqual(initial["classes"][0]["displayGrade"], "75")
+            scores.extend([{"oid": "second", "totalPoints": "50", "scoreLightModels": [{"score": "45"}]},
+                           {"oid": "third", "totalPoints": "25", "scoreLightModels": [{"score": "22"}]}])
+            read.reset_mock()
+            updated = client.sync(quarter="term-2")
+            paths = [call.args[0] for call in read.call_args_list]
+            self.assertNotIn("/classes/term-2", paths)
+            self.assertEqual(paths.count("/assignments"), 2)
+            self.assertEqual(updated["classes"][0]["displayGrade"], "81.14")
+            for key in ("current:current", "current:term-2"):
+                course = updated["gradePeriods"][key]["classes"][0]
+                self.assertEqual(course["displayGrade"], "81.14")
+                self.assertEqual([a["oid"] for a in course["assignments"] if a["termOid"] == "term-2"],
+                                 ["first", "second", "third"])
+            self.assertEqual(initial["classes"][0]["displayGrade"], "75")
+
     def test_full_sync_caches_both_years_and_reads_assignments_once(self):
         client = AspenClient(requests.cookies.RequestsCookieJar())
         calls = []

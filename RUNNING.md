@@ -57,11 +57,12 @@ session** in Connection (or Refresh) to try the saved cookies again. Your last
 successful data stays available if the retry fails. Re-enter fresh values if
 Aspen continues to reject the session.
 
-Current grades and recent activity refresh every minute. Previous-year and
-individual-quarter views are cached for up to an hour; their last-updated time
-appears beside the grade-period controls. **Refresh** and **Retry saved session**
-force a complete update of every period. Every downloaded period stays available
-for instant switching while a refresh runs or Aspen is unavailable.
+Recent activity and grades for each current-year quarter refresh every minute.
+Individual quarter rosters and previous-year views are cached for up to an hour.
+The last update time appears beside the grade-period controls. **Refresh**
+and **Retry saved session** force a complete update of every period. Every
+downloaded period stays available for instant switching while a refresh runs
+or Aspen is unavailable.
 
 Dashboard polling downloads records only when the account's snapshot revision
 changes. Saved snapshots and browser downloads share repeated courses and

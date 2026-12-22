@@ -748,6 +748,7 @@ class AspenClient:
         self.session.headers.update({"Accept": "application/json", "deploymentId": "x2sis"})
         self.desktop_available = any(c.name == "JSESSIONID" and c.path.startswith("/aspen") for c in cookies)
         self.history_cache = {}
+        self.quarter_rosters = {}
         self.history_updated_at = None
         self.activity_assignment_totals = {}
 
@@ -788,17 +789,19 @@ class AspenClient:
             raise AuthenticationRequired("Aspen returned its login page. Reconnect your session.") from None
 
     def sync(self, year="current", quarter="current"):
-        shared = {"api": {}, "summaries": {}, "courses": {}}
         expired = self.history_updated_at is None or time.monotonic() >= self.history_updated_at + HISTORY_REFRESH_SECONDS
         history = {} if expired else dict(self.history_cache)
+        # The dashboard uses an explicit quarter for its current average.
+        # Cache the roster, then recompute each quarter from this sync's scores.
+        shared = {"api": {}, "summaries": {}, "courses": {},
+                  "rosters": {} if expired else dict(self.quarter_rosters)}
 
         def load(context, term):
             key = context, term
-            historical = key not in {("current", "current"), ("current", "all")}
-            if historical and key in history:
+            if context == "previous" and key in history:
                 return history[key]
             snapshot = self.sync_period(context, term, shared)
-            if historical:
+            if context == "previous":
                 history[key] = snapshot
             return snapshot
 
@@ -807,6 +810,7 @@ class AspenClient:
             snapshot, shared["courses"], {} if expired else self.activity_assignment_totals)
         # Publish the history cache only after all required reads succeed.
         self.history_cache = history
+        self.quarter_rosters = shared["rosters"]
         self.activity_assignment_totals = activity_totals
         if expired:
             self.history_updated_at = time.monotonic()
@@ -871,13 +875,14 @@ class AspenClient:
     def sync_period(self, year="current", quarter="current", shared=None):
         # Reuse assignment/term reads across quarter views within this refresh.
         # These shared reads expire after each sync; sync() caches historical views separately.
-        def read(path, params=None):
+        def read(path, params=None, *, cache_roster=False):
             if shared is None:
                 return self.api(path, params)
             key = (path, tuple(sorted((params or {}).items())))
-            if key not in shared["api"]:
-                shared["api"][key] = self.api(path, params)
-            return shared["api"][key]
+            cache = shared["rosters"] if cache_roster else shared["api"]
+            if key not in cache:
+                cache[key] = self.api(path, params)
+            return cache[key]
 
         user = read("/users/current")
         student = read("/students/studentByPersonOid", {"personOid": user["personOid"]})
@@ -906,7 +911,8 @@ class AspenClient:
             if quarter not in {"current", "all"} and quarter not in {term["oid"] for term in school_terms}:
                 continue
             classes.extend(read("/classes/" + quote(quarter, safe=""), {"studentOid": student_oid,
-                           "schoolOid": school["oid"], "districtContext": year}) or [])
+                           "schoolOid": school["oid"], "districtContext": year},
+                           cache_roster=year == "current" and quarter not in {"current", "all"}) or [])
         if quarter not in {"current", "all"} and quarter not in {term["oid"] for term in quarters}:
             raise AspenError("That quarter is not available for this school year. Choose another quarter.")
         use_desktop = self.desktop_available and year == "current"
@@ -952,7 +958,8 @@ class AspenClient:
             schedule_oid = course["studentScheduleOid"]
             key = year, schedule_oid
             details = shared.get("courses", {}).get(key) if shared is not None else None
-            if details is None:
+            first_read = details is None
+            if first_read:
                 terms = [academic_fields(term, "oid gradeTermId") for term in read("/gradeTerm/class/" + quote(schedule_oid, safe=""))]
                 assignments = []
                 for term in terms:
@@ -964,7 +971,7 @@ class AspenClient:
                 if shared is not None:
                     shared.setdefault("courses", {})[key] = details
             terms, assignments = details
-            if use_desktop and assignments and not any(
+            if first_read and use_desktop and assignments and not any(
                     a.get("comment") or a.get("feedback") for a in assignments):
                 try:
                     _, detail_form = read_class_list_form(self.request("GET", CLASS_LIST_PATH).text)
